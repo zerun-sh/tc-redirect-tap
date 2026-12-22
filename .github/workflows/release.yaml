@@ -1,18 +1,23 @@
 name: Release
 
 on:
-  create:
+  push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: 1.23
 
@@ -23,22 +28,51 @@ jobs:
         run: make test
 
       - name: Build
+        env:
+          CGO_ENABLED: 0
         run: |
-          GOOS=linux GOARCH=amd64 go build -o bin/tc-redirect-tap-amd64 ./cmd/tc-redirect-tap
-          GOOS=linux GOARCH=arm64 go build -o bin/tc-redirect-tap-arm64 ./cmd/tc-redirect-tap
+          GOOS=linux GOARCH=amd64 go build -o bin/tc-redirect-tap-linux-amd64 ./cmd/tc-redirect-tap
+          GOOS=linux GOARCH=arm64 go build -o bin/tc-redirect-tap-linux-arm64 ./cmd/tc-redirect-tap
 
       - name: Sign
         run: |
-          echo "${{ hashFiles('bin/tc-redirect-tap-amd64') }}" > bin/tc-redirect-tap-amd64.sha256
-          echo "${{ hashFiles('bin/tc-redirect-tap-arm64') }}" > bin/tc-redirect-tap-arm64.sha256
+          echo "${{ hashFiles('bin/tc-redirect-tap-linux-amd64') }}" > bin/tc-redirect-tap-linux-amd64.sha256
+          echo "${{ hashFiles('bin/tc-redirect-tap-linux-arm64') }}" > bin/tc-redirect-tap-linux-arm64.sha256
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            bin/tc-redirect-tap-amd64
-            bin/tc-redirect-tap-arm64
-            bin/tc-redirect-tap-amd64.sha256
-            bin/tc-redirect-tap-arm64.sha256
+            bin/tc-redirect-tap-linux-amd64
+            bin/tc-redirect-tap-linux-arm64
+            bin/tc-redirect-tap-linux-amd64.sha256
+            bin/tc-redirect-tap-linux-arm64.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          # Anyone can read this repository's logs.
+          mask-aws-account-id: true
+
+      - name: Publish on downloads.zerun.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          downloads=s3://zerun-downloads-$(aws sts get-caller-identity --query Account --output text)/tc-redirect-tap
+          gh release download "$VERSION" --pattern '*-amd64' --pattern '*-arm64' --dir files
+          aws s3 cp --recursive files "$downloads/$VERSION/"
+          # Last, so that it never names a version whose files are missing.
+          echo "$VERSION" | aws s3 cp - "$downloads/latest" --content-type text/plain
